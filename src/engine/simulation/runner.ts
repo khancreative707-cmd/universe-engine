@@ -22,7 +22,7 @@ export class Runner {
     this.renderer = new Renderer(canvas);
     this.labels = new Labels(labelHost);
     this.detach = attachControls(canvas, this);
-    this.ratio = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.ratio = Math.min(window.devicePixelRatio || 1, window.innerWidth < 980 ? 1.25 : 1.5);
     this.mount('universe');
     this.camera.distance *= 2.2; this.camera.yaw -= 0.7;
     this.raf = requestAnimationFrame(this.frame);
@@ -202,8 +202,12 @@ export class Runner {
     else if (quality === 'low') this.ratio = 0.65;
     else if (now > this.ratioAt) {
       this.ratioAt = now + 1200;
-      if (this.frameAvg > 30 && this.ratio > 0.5) this.ratio = Math.max(0.5, this.ratio * 0.82);
-      else if (this.frameAvg < 18 && this.ratio < Math.min(max, 1.75)) this.ratio = Math.min(max, 1.75, this.ratio * 1.12);
+      // Narrow screens (phones) render at high devicePixelRatio, so cap them lower:
+      // a 2-3x render there costs far more and gains little visible sharpness.
+      const cap = Math.min(max, window.innerWidth < 980 ? 1.4 : 1.75);
+      const floor = 0.75; // never blur below this; 0.5 read as visibly soft on phones
+      if (this.frameAvg > 30 && this.ratio > floor) this.ratio = Math.max(floor, this.ratio * 0.82);
+      else if (this.frameAvg < 18 && this.ratio < cap) this.ratio = Math.min(cap, this.ratio * 1.12);
     }
     const hole = scene.sky === 'hole';
     this.renderer.bloomEnabled = quality !== 'low';

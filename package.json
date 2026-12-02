@@ -1,0 +1,29 @@
+{
+  "name": "universe-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Explore the universe. Experiment with science. Understand how everything works.",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node scripts/serve.mjs",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsx --test tests/physics.test.ts tests/experiments.test.ts",
+    "test:e2e": "node tests/e2e/run.mjs shell && node tests/e2e/run.mjs challenges && node tests/e2e/run.mjs mobile && node tests/e2e/run.mjs experiments"
+  },
+  "dependencies": {
+    "katex": "0.16.47",
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "esbuild": "0.28.2",
+    "playwright": "1.63.0",
+    "tailwindcss": "4.3.3",
+    "tsx": "4.23.12",
+    "typescript": "6.0.3"
+  }
+}

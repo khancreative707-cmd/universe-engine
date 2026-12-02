@@ -1,0 +1,3 @@
+Inter © The Inter Project Authors. Montserrat © The Montserrat Project Authors.
+Both are licensed under the SIL Open Font License 1.1 (https://openfontlicense.org). Files here are subsets.
+KaTeX fonts, bundled at build time, are distributed with KaTeX under the MIT licence.

@@ -1,0 +1,1 @@
+{ "extends": "./tsconfig.json", "include": ["src", "typings/offline-react.d.ts"] }

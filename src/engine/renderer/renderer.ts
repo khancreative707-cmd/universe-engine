@@ -2,10 +2,11 @@ import { Scene, Material, SURF } from './scene';
 import { OrbitCamera } from './camera';
 import * as G from './geometry';
 import * as S from './shaders';
+import { SKY_LITE_FS } from './skyLite';
 import { M4, compose } from '../math/mat4';
 import { V3, norm, cross, sub } from '../math/vec';
 
-interface Program { p: WebGLProgram; u: (n: string) => WebGLUniformLocation | null }
+interface Program { p: WebGLProgram; u: (n: string) => WebGLUniformLocation | null; name: string; soft: boolean; state: -1 | 0 | 1; shaders: WebGLShader[]; inst: number }
 interface Mesh { vao: WebGLVertexArrayObject; count: number; buffers: WebGLBuffer[] }
 interface Target { fb: WebGLFramebuffer; tex: WebGLTexture; w: number; h: number }
 export interface Viewport { scene: Scene; camera: OrbitCamera }
@@ -13,6 +14,18 @@ export interface Viewport { scene: Scene; camera: OrbitCamera }
 export class Renderer {
   readonly gl: WebGL2RenderingContext;
   private programs: Record<string, Program> = {};
+  /** `?lite` in the URL skips every detailed shader (a manual escape hatch for very slow graphics drivers). */
+  private lite = typeof location !== 'undefined' && /[?&]lite\b/.test(location.search);
+  private variants = new Map<number, Program>();
+  private parallel: { COMPLETION_STATUS_KHR: number } | null = null;
+  private bakeFb: WebGLFramebuffer | null = null; private bakeStep = 0;
+  private drawNo = 0; private stamp = new Map<Program, number>();
+  /** True once every program for the current scene is linked and the sky is baked. */
+  ready = false;
+  /** Detailed shaders are still being built in the background. */
+  enhancing = false;
+  /** Detailed programs are submitted one per frame, and only after the first frame is on screen. */
+  private kickBudget = 1;
   private meshes = new Map<string, Mesh>();
   private dyn = new Map<string, Mesh>();
   private cube!: WebGLTexture;
@@ -31,6 +44,7 @@ export class Renderer {
     const gl = canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL 2 is not available in this browser.');
     this.gl = gl;
+    this.parallel = gl.getExtension('KHR_parallel_shader_compile');
     this.hdr = !!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
     this.init();
   }
@@ -38,9 +52,12 @@ export class Renderer {
   private init() {
     const gl = this.gl;
     const P = (name: string, vs: string, fs: string) => (this.programs[name] = this.program(name, vs, fs));
-    P('mesh', S.MESH_VS, S.MESH_FS); P('line', S.LINE_VS, S.LINE_FS); P('sprite', S.SPRITE_VS, S.SPRITE_FS);
-    P('sky', S.FULL_VS, S.SKY_FS); P('hole', S.FULL_VS, S.HOLE_FS); P('bake', S.FULL_VS, S.BAKE_FS);
+    // Programs are only *submitted* here. Linking happens off the main thread where the browser allows it,
+    // and nothing is queried until render() sees the program is complete, so opening the app never blocks.
+    // Cheap programs first so the app is usable immediately; the detailed ones are submitted after them.
+    P('skyLite', S.FULL_VS, SKY_LITE_FS); P('line', S.LINE_VS, S.LINE_FS); P('sprite', S.SPRITE_VS, S.SPRITE_FS);
     P('bright', S.FULL_VS, S.BRIGHT_FS); P('up', S.FULL_VS, S.BLUR_UP_FS); P('composite', S.FULL_VS, S.COMPOSITE_FS);
+    this.meshProgram(0);
     const geos: Record<string, G.Geometry> = {
       sphere: G.sphere(), sphereLo: G.sphere(18, 12), box: G.box(), cylinder: G.cylinder(), cone: G.cylinder(1, 0), torus: G.torus(0.07), torusThin: G.torus(0.012, 128, 8),
       plane: G.plane(), ring: G.annulus(0.55), disc: G.annulus(0.001, 48), rock: G.rock(),
@@ -50,21 +67,65 @@ export class Renderer {
     this.instanceBuf = gl.createBuffer()!;
     [this.lineVao, this.lineBuf] = this.instanced([[0, 3, 0], [1, 3, 3], [2, 4, 6], [3, 1, 10]], 11);
     [this.spriteVao, this.spriteBuf] = this.instanced([[0, 3, 0], [1, 4, 3], [2, 1, 7]], 8);
-    this.bakeSky();
+    this.initBake();
   }
 
-  private program(name: string, vs: string, fs: string): Program {
-    const gl = this.gl, p = gl.createProgram()!;
+  private program(name: string, vs: string, fs: string, soft = false): Program {
+    if (soft && this.lite) return { p: null as unknown as WebGLProgram, name, soft, state: -1, shaders: [], inst: -1, u: () => null };
+    const gl = this.gl, p = gl.createProgram()!, shaders: WebGLShader[] = [];
     for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
       const s = gl.createShader(type)!;
       gl.shaderSource(s, src); gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(`Shader ${name}: ${gl.getShaderInfoLog(s)}`);
-      gl.attachShader(p, s); gl.deleteShader(s);
+      gl.attachShader(p, s); shaders.push(s);
     }
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(`Link ${name}: ${gl.getProgramInfoLog(p)}`);
     const cache = new Map<string, WebGLUniformLocation | null>();
-    return { p, u: (n) => { if (!cache.has(n)) cache.set(n, gl.getUniformLocation(p, n)); return cache.get(n)!; } };
+    return { p, name, soft, state: 0, shaders, inst: -1, u: (n) => { if (!cache.has(n)) cache.set(n, gl.getUniformLocation(p, n)); return cache.get(n)!; } };
+  }
+  /** Non-blocking readiness check. Throws with the driver log if the program failed to build. */
+  private isReady(pr: Program): boolean {
+    if (pr.state !== 0) return pr.state === 1;
+    if (!pr.p) return false;
+    const gl = this.gl;
+    if (gl.isContextLost()) return false;
+    if (this.parallel && !gl.getProgramParameter(pr.p, this.parallel.COMPLETION_STATUS_KHR)) return false;
+    if (!gl.getProgramParameter(pr.p, gl.LINK_STATUS)) {
+      const log = [gl.getProgramInfoLog(pr.p), ...pr.shaders.map((s) => gl.getShaderInfoLog(s))].filter(Boolean).join('\n');
+      if (pr.soft) { console.warn(`Shader ${pr.name} unavailable on this GPU, using the simple look:\n${log}`); pr.state = -1; return false; }
+      throw new Error(`Shader ${pr.name}: ${log}`);
+    }
+    for (const s of pr.shaders) gl.deleteShader(s);
+    pr.shaders = []; pr.state = 1;
+    return true;
+  }
+  /** One mesh program per surface type: the surface id is a compile-time constant, so each variant only
+   *  contains the shading code it needs instead of the whole uber shader. Built on first use. */
+  private meshProgram(surface: number): Program {
+    let pr = this.variants.get(surface);
+    if (!pr) {
+      if (PREMIUM.has(surface) && !this.canKick()) return STUB;
+      const fs = S.MESH_FS.replace('uniform int uSurface;', `const int uSurface = ${surface};`);
+      if (fs === S.MESH_FS) throw new Error('Mesh shader has no uSurface declaration to specialise.');
+      pr = this.program('mesh' + surface, S.MESH_VS, fs, PREMIUM.has(surface));
+      this.variants.set(surface, pr);
+    }
+    return pr;
+  }
+  /** Detailed programs by name (hole, bake, sky). Returns a not-ready stub until it is this program's turn. */
+  private programFor(name: 'hole' | 'bake' | 'sky'): Program {
+    let pr = this.programs[name];
+    if (!pr) {
+      if (!this.canKick()) return STUB;
+      const fs = name === 'hole' ? S.HOLE_FS : name === 'bake' ? S.BAKE_FS : S.SKY_FS;
+      pr = this.program(name, S.FULL_VS, fs, true);
+      this.programs[name] = pr;
+    }
+    return pr;
+  }
+  private canKick(): boolean {
+    if (this.lite) return true;
+    if (!this.ready || this.kickBudget <= 0) return false;
+    this.kickBudget--; return true;
   }
   private upload(g: G.Geometry, dynamic: boolean): Mesh {
     const gl = this.gl, vao = gl.createVertexArray()!, buffers: WebGLBuffer[] = [];
@@ -88,22 +149,36 @@ export class Renderer {
     gl.bindVertexArray(null);
     return [vao, buf];
   }
-  private bakeSky() {
-    const gl = this.gl, size = 1024;
+  private initBake() {
+    const gl = this.gl, size = BAKE;
     this.cube = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_CUBE_MAP, this.cube);
     const type = this.hdr ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, internal = this.hdr ? gl.RGBA16F : gl.RGBA8;
     for (let f = 0; f < 6; f++) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, internal, size, size, 0, gl.RGBA, type, null);
     gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     for (const w of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_CUBE_MAP, w, gl.CLAMP_TO_EDGE);
-    const fb = gl.createFramebuffer()!;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0, 0, size, size);
-    const prog = this.programs.bake; gl.useProgram(prog.p); gl.bindVertexArray(this.emptyVao);
-    for (let f = 0; f < 6; f++) {
+    this.bakeFb = gl.createFramebuffer()!;
+  }
+  /** Bakes the Milky Way cubemap a few small strips per frame (24 strips: 6 faces x 4), so no single GPU
+   *  call is long enough to freeze the page or trip a driver watchdog. Returns true when finished. */
+  private bakeSome(strips: number): boolean {
+    if (!this.bakeFb) return true;
+    const gl = this.gl, prog = this.programFor('bake');
+    if (!this.isReady(prog)) return false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFb); gl.viewport(0, 0, BAKE, BAKE);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.useProgram(prog.p); gl.bindVertexArray(this.emptyVao);
+    const h = BAKE / STRIPS;
+    for (let k = 0; k < strips && this.bakeStep < 6 * STRIPS; k++, this.bakeStep++) {
+      const f = Math.floor(this.bakeStep / STRIPS), j = this.bakeStep % STRIPS;
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, this.cube, 0);
+      gl.scissor(0, j * h, BAKE, h);
       gl.uniform1i(prog.u('uFace'), f); gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
-    gl.deleteFramebuffer(fb); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (this.bakeStep < 6 * STRIPS) return false;
+    gl.deleteFramebuffer(this.bakeFb); this.bakeFb = null;
+    return true;
   }
 
   private target(w: number, h: number): Target {
@@ -165,9 +240,51 @@ export class Renderer {
     gl.uniform3fv(p.u('uRim'), m.rim ?? [0, 0, 0]); gl.uniform4fv(p.u('uOcc'), m.occ ?? [0, 0, 0, 0]);
   }
 
-  render(views: Viewport[], time: number, warp: number) {
+  /** Submits every program the scene needs and reports whether the *basic* ones are linked. Never blocks.
+   *  Detailed (premium) programs are optional: until one is ready the scene uses a simple stand-in. */
+  private prepare(views: Viewport[]): boolean {
+    let ok = true, waiting = 0;
+    for (const name of ['skyLite', 'line', 'sprite', 'bright', 'up', 'composite']) if (!this.isReady(this.programs[name])) ok = false;
+    if (!this.isReady(this.meshProgram(0))) ok = false;
+    const seen = new Set<number>();
+    let space = false;
+    for (const v of views) {
+      if (v.scene.sky === 'hole') { const h = this.programFor('hole'); this.isReady(h); if (h.state === 0) waiting++; }
+      if (v.scene.sky === 'space') space = true;
+      for (const it of v.scene.meshes) seen.add(it.mat.surface ?? 0);
+      for (const it of v.scene.instances) seen.add(it.mat.surface ?? 0);
+    }
+    for (const sf of seen) {
+      const pr = this.meshProgram(sf);
+      if (!this.isReady(pr) && !pr.soft) ok = false;
+      if (pr.soft && pr.state === 0) waiting++;
+    }
+    if (space) {
+      const sk = this.programFor('sky');
+      if (!this.isReady(sk)) { if (sk.state === 0) waiting++; }
+      else if (this.bakeFb) { this.bakeSome(2); waiting++; }
+    }
+    this.enhancing = waiting > 0;
+    return ok;
+  }
+
+  /** True when the full space sky (Milky Way cubemap plus star field) can be used. */
+  private skyReady() { return this.programs.sky?.state === 1 && !this.bakeFb; }
+  /** Program for a surface right now: the detailed one if built, else a simple stand-in (or null to skip). */
+  private surfaceProgram(surface: number): Program | null {
+    const pr = this.meshProgram(surface);
+    if (pr.state === 1) return pr;
+    if (pr.soft) return surface === SURF.atmo || surface === SURF.clouds ? null : this.meshProgram(0);
+    return pr;
+  }
+
+  /** Draws a frame. Returns false (and draws nothing) while shaders or the sky are still being prepared. */
+  render(views: Viewport[], time: number, warp: number): boolean {
     const gl = this.gl;
-    if (!this.msaa || !this.resolve || gl.isContextLost()) return;
+    if (!this.msaa || !this.resolve || gl.isContextLost()) return false;
+    this.kickBudget = 1;
+    if (!this.prepare(views)) return false;
+    this.ready = true;
     this.stats.draws = 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.msaa.fb);
     gl.enable(gl.SCISSOR_TEST);
@@ -184,6 +301,7 @@ export class Renderer {
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaa.fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.resolve.fb);
     gl.blitFramebuffer(0, 0, this.width, this.height, 0, 0, this.width, this.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     this.post(views[0].scene.bloom, time, warp);
+    return true;
   }
 
   private draw(scene: Scene, cam: OrbitCamera, aspect: number, w: number, h: number, time: number) {
@@ -193,51 +311,58 @@ export class Renderer {
     // sky
     gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
     const hole = scene.sky === 'hole';
-    const sky = this.programs[hole ? 'hole' : 'sky'];
+    const sky = hole && this.programs.hole?.state === 1 ? this.programs.hole : scene.sky === 'space' && this.skyReady() ? this.programs.sky : this.programs.skyLite;
     gl.useProgram(sky.p); gl.bindVertexArray(this.emptyVao);
     gl.uniformMatrix4fv(sky.u('uInvViewProj'), false, invert(vp));
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_CUBE_MAP, this.cube); gl.uniform1i(sky.u('uCube'), 0);
     gl.uniform1f(sky.u('uTime'), time);
-    if (hole) { gl.uniform1f(sky.u('uScale'), scene.hole.scale); gl.uniform1f(sky.u('uDisk'), scene.hole.disk); gl.uniform1f(sky.u('uLens'), scene.hole.lens); gl.uniform1f(sky.u('uSteps'), this.holeSteps); }
+    if (sky === this.programs.hole) { gl.uniform1f(sky.u('uScale'), scene.hole.scale); gl.uniform1f(sky.u('uDisk'), scene.hole.disk); gl.uniform1f(sky.u('uLens'), scene.hole.lens); gl.uniform1f(sky.u('uSteps'), this.holeSteps); }
     else { gl.uniform1i(sky.u('uMode'), scene.sky === 'space' ? 0 : 1); gl.uniform3fv(sky.u('uTint'), scene.tint); }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     this.syncDynamic(scene);
     gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
-    const mp = this.programs.mesh;
-    gl.useProgram(mp.p);
-    gl.uniformMatrix4fv(mp.u('uViewProj'), false, vp); gl.uniform3fv(mp.u('uCam'), eye); gl.uniform1f(mp.u('uTime'), time);
-    gl.uniform3fv(mp.u('uAmbSky'), scene.ambientSky); gl.uniform3fv(mp.u('uAmbGround'), scene.ambientGround);
+    const drawNo = ++this.drawNo;
     const lights = scene.lights.slice(0, 3);
-    gl.uniform1i(mp.u('uLights'), lights.length);
-    if (lights.length) {
-      const pos = new Float32Array(12), col = new Float32Array(9);
-      lights.forEach((l, i) => { pos.set(l.v, i * 4); col.set(l.color, i * 3); });
-      gl.uniform4fv(mp.u('uLightPos[0]'), pos); gl.uniform3fv(mp.u('uLightColor[0]'), col);
-    }
+    const lpos = new Float32Array(12), lcol = new Float32Array(9);
+    lights.forEach((l, i) => { lpos.set(l.v, i * 4); lcol.set(l.color, i * 3); });
+    let cur: Program | null = null;
+    /** Binds the mesh program for a surface and sets the per-view uniforms the first time it is used this draw. */
+    const use = (surface: number, inst: number): Program | null => {
+      const mp = this.surfaceProgram(surface);
+      if (!mp) return null;
+      if (mp !== cur) { gl.useProgram(mp.p); cur = mp; }
+      if (this.stamp.get(mp) !== drawNo) {
+        this.stamp.set(mp, drawNo);
+        gl.uniformMatrix4fv(mp.u('uViewProj'), false, vp); gl.uniform3fv(mp.u('uCam'), eye); gl.uniform1f(mp.u('uTime'), time);
+        gl.uniform3fv(mp.u('uAmbSky'), scene.ambientSky); gl.uniform3fv(mp.u('uAmbGround'), scene.ambientGround);
+        gl.uniform1i(mp.u('uLights'), lights.length);
+        if (lights.length) { gl.uniform4fv(mp.u('uLightPos[0]'), lpos); gl.uniform3fv(mp.u('uLightColor[0]'), lcol); }
+      }
+      if (mp.inst !== inst) { gl.uniform1i(mp.u('uInstanced'), inst); mp.inst = inst; }
+      return mp;
+    };
     const isClear = (m: Material) => !m.additive && ((m.opacity ?? 1) < 1 || m.surface === SURF.floor);
     const one = (it: { mesh: string; matrix: M4; mat: Material }) => {
       const mesh = this.meshes.get(it.mesh) ?? this.dyn.get(it.mesh);
       if (!mesh) return;
-      this.material(mp, it.mat); gl.uniformMatrix4fv(mp.u('uModel'), false, it.matrix);
+      const mp = use(it.mat.surface ?? 0, 0);
+      if (!mp) return;
+      this.material(mp, it.mat.surface === SURF.star && mp.name === 'mesh0' ? { ...it.mat, emissive: Math.max(it.mat.emissive ?? 0, 1.4) } : it.mat); gl.uniformMatrix4fv(mp.u('uModel'), false, it.matrix);
       gl.bindVertexArray(mesh.vao); gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0); this.stats.draws++;
     };
-    gl.uniform1i(mp.u('uInstanced'), 0);
     for (const it of scene.meshes) if (!isClear(it.mat) && !it.mat.additive) one(it);
     // instanced meshes
-    if (scene.instances.length) {
-      gl.uniform1i(mp.u('uInstanced'), 1);
-      for (const it of scene.instances) {
-        const mesh = this.meshes.get(it.mesh)!;
-        gl.bindVertexArray(mesh.vao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf); gl.bufferData(gl.ARRAY_BUFFER, it.data, gl.STREAM_DRAW);
-        gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 24, 0); gl.vertexAttribDivisor(3, 1);
-        gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 2, gl.FLOAT, false, 24, 16); gl.vertexAttribDivisor(4, 1);
-        this.material(mp, it.mat); gl.uniformMatrix4fv(mp.u('uModel'), false, IDENTITY);
-        gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, it.count); this.stats.draws++;
-        gl.disableVertexAttribArray(3); gl.disableVertexAttribArray(4);
-      }
-      gl.uniform1i(mp.u('uInstanced'), 0);
+    for (const it of scene.instances) {
+      const mesh = this.meshes.get(it.mesh)!, mp = use(it.mat.surface ?? 0, 1);
+      if (!mp) continue;
+      gl.bindVertexArray(mesh.vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf); gl.bufferData(gl.ARRAY_BUFFER, it.data, gl.STREAM_DRAW);
+      gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 24, 0); gl.vertexAttribDivisor(3, 1);
+      gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 2, gl.FLOAT, false, 24, 16); gl.vertexAttribDivisor(4, 1);
+      this.material(mp, it.mat); gl.uniformMatrix4fv(mp.u('uModel'), false, IDENTITY);
+      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, it.count); this.stats.draws++;
+      gl.disableVertexAttribArray(3); gl.disableVertexAttribArray(4);
     }
     // translucent, back to front
     gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
@@ -298,6 +423,11 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE0);
   }
 }
+const BAKE = 1024, STRIPS = 4;
+const STUB: Program = { p: null as unknown as WebGLProgram, name: 'pending', soft: true, state: 0, shaders: [], inst: -1, u: () => null };
+/** Surfaces whose shaders are large (procedural planets, Sun, clouds...). They are built in the background and
+ *  replaced by a simple stand-in until ready, so a slow shader compiler can never block the app. */
+const PREMIUM = new Set<number>([SURF.rock, SURF.earth, SURF.gas, SURF.star, SURF.mars, SURF.ice, SURF.moon, SURF.atmo, SURF.jupiter, SURF.clouds, SURF.mercury, SURF.io, SURF.hazy, SURF.saturn, SURF.iceGiant]);
 const IDENTITY = compose([0, 0, 0], [0, 0, 0], [1, 1, 1]);
 export function invert(m: M4): M4 {
   const o = new Float32Array(16);

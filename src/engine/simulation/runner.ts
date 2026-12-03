@@ -14,7 +14,7 @@ import type { V3 } from '../math/vec';
 export class Runner {
   renderer: Renderer; camera = new OrbitCamera(); main!: Instance; base: Instance | null = null;
   private transition = new Transition(); private labels: Labels; private raf = 0; private last = 0; private clock = 0;
-  private publishAt = 0; private frameAvg = 16; private ratio = 1; private ratioAt = 0; private detach: () => void;
+  private booted = false; private enhancing = false; private bootAt = 0; private publishAt = 0; private frameAvg = 16; private ratio = 1; private ratioAt = 0; private detach: () => void;
   private lastVP: { scenes: Scene[] } = { scenes: [] };
   private dragging: string | null = null; private followId: string | null = null; fps = 60;
 
@@ -22,7 +22,7 @@ export class Runner {
     this.renderer = new Renderer(canvas);
     this.labels = new Labels(labelHost);
     this.detach = attachControls(canvas, this);
-    this.ratio = Math.min(window.devicePixelRatio || 1, window.innerWidth < 980 ? 1.25 : 1.5);
+    this.ratio = 1; // start modest; adapt() raises it only if frames are cheap (capped lower on phones)
     this.mount('universe');
     this.camera.distance *= 2.2; this.camera.yaw -= 0.7;
     this.raf = requestAnimationFrame(this.frame);
@@ -186,7 +186,9 @@ export class Runner {
       this.camera.update(dt);
       this.adapt(now, s.quality, scenes[0]);
       const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
-      this.renderer.render(scenes.map((scene) => ({ scene, camera: this.camera })), this.clock, tr.warp);
+      const drew = this.renderer.render(scenes.map((scene) => ({ scene, camera: this.camera })), this.clock, tr.warp);
+      if (this.renderer.enhancing !== this.enhancing) { this.enhancing = this.renderer.enhancing; store.set({ enhancing: this.enhancing }); }
+      if (drew && !this.booted) { this.booted = true; this.frameAvg = 16; this.bootAt = now; store.set({ booted: true }); }
       this.labels.update(scenes, this.camera, w, h, tr.warp);
       this.publish();
     } catch (e) {
@@ -201,12 +203,14 @@ export class Runner {
     if (quality === 'high') this.ratio = max;
     else if (quality === 'low') this.ratio = 0.65;
     else if (now > this.ratioAt) {
-      this.ratioAt = now + 1200;
+      // React quickly during the first seconds so a weak GPU never sits at full resolution.
+      this.ratioAt = now + (this.booted && now - this.bootAt < 8000 ? 500 : 1200);
       // Narrow screens (phones) render at high devicePixelRatio, so cap them lower:
       // a 2-3x render there costs far more and gains little visible sharpness.
       const cap = Math.min(max, window.innerWidth < 980 ? 1.4 : 1.75);
       const floor = 0.75; // never blur below this; 0.5 read as visibly soft on phones
-      if (this.frameAvg > 30 && this.ratio > floor) this.ratio = Math.max(floor, this.ratio * 0.82);
+      if (this.frameAvg > 60 && this.ratio > floor) this.ratio = Math.max(floor, this.ratio * 0.7);
+      else if (this.frameAvg > 30 && this.ratio > floor) this.ratio = Math.max(floor, this.ratio * 0.82);
       else if (this.frameAvg < 18 && this.ratio < cap) this.ratio = Math.min(cap, this.ratio * 1.12);
     }
     const hole = scene.sky === 'hole';

@@ -11,7 +11,7 @@ export interface State {
   challenge: { pass: boolean; status: string } | null;
   leftOpen: boolean; rightOpen: boolean; tab: 'live' | 'science' | 'learn' | 'try';
   quality: 'auto' | 'high' | 'low';
-  discoveries: Discovery[]; visited: string[]; toast: string | null; error: string | null; slow: boolean; booted: boolean;
+  discoveries: Discovery[]; visited: string[]; toast: string | null; error: string | null; slow: boolean; booted: boolean; enhancing: boolean;
 }
 const KEY = 'universe-engine:v1';
 function load(): { discoveries: Discovery[]; visited: string[]; quality: State['quality'] } {
@@ -26,7 +26,7 @@ export const store = createStore<State>({
   page: 'explore', expId: 'universe', params: {}, baseline: null, compareNote: '',
   playing: true, speed: 1, simTime: 0, selected: null, inspect: null,
   measures: [], baseMeasures: null, chart: null, challenge: null,
-  leftOpen: !narrow, rightOpen: !narrow, tab: 'live', toast: null, error: null, slow: false, booted: false,
+  leftOpen: !narrow, rightOpen: !narrow, tab: 'live', toast: null, error: null, slow: false, booted: false, enhancing: false,
   ...load(),
 });
 let saved = '';
